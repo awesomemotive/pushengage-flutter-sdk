@@ -9,6 +9,22 @@
 # packages, and plugins designed to encourage good coding practices.
 include: package:flutter_lints/flutter.yaml
 
+analyzer:
+  errors:
+    # Flutter 3.47 deprecated package:flutter/material.dart in favour of
+    # package:material_ui, which older Flutter versions don't have. The example
+    # still has to build on the oldest Flutter the plugin supports, so it keeps
+    # material.dart. Only the example ignores this; the plugin's own lib/ is
+    # analyzed with the default rules.
+    deprecated_member_use: ignore
+  # Recent Flutter (3.50 here) adds these excludes on every `flutter analyze` or
+  # build when they are missing, which leaves git dirty and fails
+  # `flutter pub publish --dry-run`. Keep them committed.
+  exclude:
+    - build/**
+    - android/**
+    - ios/**
+
 linter:
   # The lint rules applied to this project can be customized in the
   # section below to disable rules from the `package:flutter_lints/flutter.yaml`

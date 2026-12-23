@@ -43,7 +43,7 @@ Add to your `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  pushengage_flutter_sdk: ^1.1.0
+  pushengage_flutter_sdk: ^1.2.0
 ```
 
 Then run:
@@ -86,6 +86,32 @@ allprojects {
 If your project declares repositories centrally in `settings.gradle(.kts)` under
 `dependencyResolutionManagement`, add the same `maven` line there instead.
 
+### iOS: Swift Package Manager
+
+From 1.2.0 the plugin supports iOS through Swift Package Manager only, the same as the native
+PushEngage iOS SDK: CocoaPods trunk became read-only on December 2, 2026, and the plugin can no
+longer be installed with CocoaPods.
+
+- **Flutter 3.41 or later is needed for iOS**, with Swift Package Manager on. It is on by
+  default from Flutter 3.44; on Flutter 3.41–3.43 turn it on with
+  `flutter config --enable-swift-package-manager`. The plugin then gets iOS SDK **1.3.0**
+  through its `Package.swift`; nothing else is needed for the app target.
+- **Swift Package Manager off:** Android builds work, but `pod install` for iOS stops with a
+  message that the plugin needs Swift Package Manager. Turn it on as above. Flutter keeps using
+  CocoaPods for any other plugins that still need it.
+- **Flutter older than 3.41:** upgrade Flutter to build for iOS. Android works from Flutter
+  3.22.2.
+- **Moving an app from an earlier plugin version:** remove any `pod 'PushEngage'` or
+  `pod 'PushEngageExtension'` lines from your `ios/Podfile`, then run `flutter run` or
+  `flutter build ios` once so Flutter adds the Swift packages to the Xcode project.
+
+**Notification Service and Content Extensions.** Extension targets are not managed by Flutter,
+so add the SDK to them yourself: in Xcode choose **File > Add Package Dependencies**, enter
+`https://github.com/awesomemotive/pushengage-ios-sdk.git`, set **Dependency Rule** to
+**Exact Version** `1.3.0`, and add the **PushEngageExtension** product to each extension
+target (not to `Runner`). Remove any `pod 'PushEngageExtension'` lines for those targets from
+your `Podfile`: two copies of the same modules cause duplicate-symbol and module errors.
+
 > **Prerequisites:** Firebase project (Android) + Apple Developer account (iOS). See the [Getting Started Guide](https://www.pushengage.com/documentation/setting-up-app-push-notification-in-flutter-using-pushengage/) for platform-specific setup.
 
 ---
@@ -127,6 +153,22 @@ PushEngage.deepLinkStream.listen((data) {
 });
 ```
 
+To see every notification tap, including the button that was tapped and the link the SDK
+opened, listen to `onNotificationOpened`. Taps that happen before you listen (for example the tap
+that launched the app) are kept, up to 32, and delivered when you start listening:
+
+```dart
+PushEngage.onNotificationOpened.listen((opened) {
+  // opened.actionType is NotificationActionType.opened for a tap on the body,
+  // or .taken for an action button (opened.actionId says which one).
+  // opened.url is the link of the tapped body or button, if any, and
+  // opened.urlOpenedBySdk says whether the SDK already opened it.
+  print('Tapped ${opened.notificationId}: ${opened.url}');
+});
+```
+
+Taps on sponsored notifications are not delivered.
+
 ### 4. Send a Goal Event
 
 ```dart
@@ -162,6 +204,16 @@ final subscription = PushEngage.onIAMCustomAction.listen((action) {
 // Later: subscription.cancel()
 ```
 
+To keep top and bottom banners clear of your own navigation (for example a tab bar), set extra
+space in logical pixels (iOS points, Android dp). It applies to every banner until you call it
+again; `0` and `0` restore the standard layout. On Android the values are rounded to whole dp,
+and the SDK caps the extra space at half the screen height:
+
+```dart
+final res = await PushEngage.setInAppMessageInsets(bottom: 56);
+// res.data == true when the insets were applied
+```
+
 > **Android 13+ note:** if your campaigns use the `request_notification_permission` action, no host-app code is required. The SDK requests the permission through its own fragment (on `ComponentActivity` hosts) or an invisible helper activity, receives the system result itself, and subscribes the user automatically on grant — do **not** forward `onRequestPermissionsResult` to the SDK.
 
 ---
@@ -171,6 +223,7 @@ final subscription = PushEngage.onIAMCustomAction.listen((action) {
 | Category | Methods |
 |----------|---------|
 | **Setup** | `setAppId`, `getSdkVersion`, `setSmallIconResource` (Android), `setBadgeCount`, `runConfigValidation` (Android), `enableLogging` |
+| **Logging** | `setLogLevel` (Android), `setLogHandler` (Android) |
 | **Permissions** | `requestNotificationPermission`, `getNotificationPermissionStatus` |
 | **Subscription** | `subscribe`, `unsubscribe`, `getSubscriptionStatus`, `getSubscriptionNotificationStatus` |
 | **Subscriber Data** | `getSubscriberId`, `getSubscriberDetails`, `getDeviceTokenHash` (Android), `addProfileId`, `identify`, `logout` |
@@ -179,10 +232,24 @@ final subscription = PushEngage.onIAMCustomAction.listen((action) {
 | **Events** | `sendTriggerEvent`, `sendGoal`, `addAlert`, `trackEvent` |
 | **Notifications** | `getInitialNotification` (iOS) |
 | **Campaigns** | `automatedNotification` (enable/disable) |
-| **In-App Messaging** | `triggerIAMEvent` |
-| **Streams** | `deepLinkStream` (deep link data), `onFcmConfigError` (Android FCM config errors), `onIAMCustomAction` (in-app message custom actions) |
+| **In-App Messaging** | `triggerIAMEvent`, `setInAppMessageInsets` |
+| **Streams** | `deepLinkStream` (deep link data), `onNotificationOpened` (every notification tap, with its link), `onFcmConfigError` (Android integration errors: App ID, site, Firebase config), `onIAMCustomAction` (in-app message custom actions) |
 
 All async methods return `PushEngageResult<T>` which wraps the response data and any errors for safe handling.
+
+**Logging (Android).** `setLogLevel` sets how much the native SDK logs, from
+`PushEngageLogLevel.verbose` to `PushEngageLogLevel.none`. `setLogHandler` sends the SDK's log
+lines to your Dart code instead of logcat, for example to forward them to your own crash
+reporter; pass `null` to go back to logcat. On iOS both resolve `false` and `enableLogging` stays
+the only switch.
+
+```dart
+await PushEngage.setLogLevel(PushEngageLogLevel.info);
+await PushEngage.setLogHandler((record) {
+  // record.level, record.tag, record.message, and record.error (a stack trace or null)
+  myLogger.log('${record.level.name} ${record.tag}: ${record.message}');
+});
+```
 
 Full API reference: [Flutter SDK Public APIs](https://pushengage.com/api/mobile-sdk/flutter-sdk)
 
@@ -199,7 +266,11 @@ The **`example/`** directory contains a complete Flutter app demonstrating:
 - Goal tracking
 - In-App Messaging (trigger events and custom-action handling)
 
-To run the example:
+The example needs Flutter 3.50 or later. Its Android project uses the Android Gradle plugin 9 and
+Kotlin 2.4 versions that Flutter 3.50 requires, and on iOS it gets the native SDK through Swift
+Package Manager, including the `PushEngageExtension` product for its Notification Service and
+Content Extensions. Your own app does not need these versions (see Requirements). To run the
+example:
 
 ```bash
 cd example
@@ -221,7 +292,7 @@ flutter run
 
 | Requirement | Minimum |
 |-------------|---------|
-| Flutter | 3.22.2+ |
+| Flutter | 3.22.2+ for Android; 3.41+ with Swift Package Manager for iOS |
 | Dart | 3.4.3+ |
 | iOS | 15.0+ |
 | Android | 5.0+ (API 21) |

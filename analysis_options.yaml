@@ -1,3 +1,11 @@
+# Recent Flutter (3.50 here) adds these excludes on every `flutter analyze` or
+# build when they are missing, which leaves git dirty and fails
+# `flutter pub publish --dry-run`. Keep them committed.
+analyzer:
+  exclude:
+    - build/**
+    - android/**
+    - ios/**
 include: package:flutter_lints/flutter.yaml
 
 # Additional information about this file can be found at

@@ -47,17 +47,22 @@ void main() {
       PushEngage.trackEvent,
       PushEngage.runConfigValidation,
       PushEngage.triggerIAMEvent,
+      PushEngage.setInAppMessageInsets,
+      PushEngage.setLogLevel,
+      PushEngage.setLogHandler,
     ];
     for (final m in members) {
       expect(m, isA<Function>());
     }
   });
 
-  test('exposes the deepLink, FCM config-error, and IAM custom-action streams',
+  test(
+      'exposes the deepLink, FCM config-error, IAM custom-action and notification-opened streams',
       () {
     messenger.setMockMethodCallHandler(channel, (c) async => null);
     expect(PushEngage.deepLinkStream, isA<Stream<Map<String, dynamic>?>>());
     expect(PushEngage.onFcmConfigError, isA<Stream<FcmConfigError>>());
     expect(PushEngage.onIAMCustomAction, isA<Stream<IAMCustomAction>>());
+    expect(PushEngage.onNotificationOpened, isA<Stream<NotificationOpened>>());
   });
 }

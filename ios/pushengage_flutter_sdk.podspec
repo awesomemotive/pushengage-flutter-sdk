@@ -1,23 +1,17 @@
 #
-# To learn more about a Podspec see http://guides.cocoapods.org/syntax/podspec.html.
-# Run `pod lib lint pushengage_flutter_sdk.podspec` to validate before publishing.
+# PushEngage Flutter SDK supports iOS through Swift Package Manager only, from
+# 1.2.0: see pushengage_flutter_sdk/Package.swift. This podspec is not a way to
+# install the plugin with CocoaPods.
 #
-Pod::Spec.new do |s|
-  s.name             = 'pushengage_flutter_sdk'
-  s.version          = '1.1.0'
-  s.summary          = 'PushEngage Flutter SDK'
-  s.description      = 'Provide the feature for Apple push notification.'
-  s.homepage         = 'http://www.pushengage.com'
-  s.license          = { :file => '../LICENSE' }
-  s.author           = { "PushEngage" => "care@pushengage.com" }
-  s.source           = { :path => '.' }
-  s.source_files = 'Classes/**/*'
-  s.dependency 'Flutter'
-  s.dependency 'PushEngage', '1.1.0'
-  # Must be >= the PushEngage pod's deployment target (15.0 as of 1.1.0).
-  s.platform = :ios, '15.0'
-
-  # Flutter.framework does not contain a i386 slice.
-  s.pod_target_xcconfig = { 'DEFINES_MODULE' => 'YES', 'EXCLUDED_ARCHS[sdk=iphonesimulator*]' => 'i386' }
-  s.swift_version = '5.0'
-end
+# It exists because Flutter refuses every build, Android included, when Swift
+# Package Manager is off and an iOS plugin has a Package.swift but no podspec.
+# With Swift Package Manager on, Flutter skips this file. With it off, Android
+# builds work and `pod install` for iOS stops here with the fix.
+#
+raise Pod::Informative, <<~MSG
+  pushengage_flutter_sdk supports iOS through Swift Package Manager only (from 1.2.0).
+  Use Flutter 3.41 or later and turn Swift Package Manager on:
+    flutter config --enable-swift-package-manager
+  Then remove any `pod 'PushEngage'` or `pod 'PushEngageExtension'` lines from ios/Podfile.
+  See https://github.com/awesomemotive/pushengage-flutter-sdk#ios-swift-package-manager
+MSG

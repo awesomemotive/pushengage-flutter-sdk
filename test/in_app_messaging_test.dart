@@ -56,6 +56,51 @@ void main() {
     });
   });
 
+  group('setInAppMessageInsets', () {
+    test('forwards top and bottom and returns whether they were applied',
+        () async {
+      responder = (_) => true;
+      final res = await PushEngage.setInAppMessageInsets(top: 8, bottom: 64);
+      expect(calls.single.method, 'PushEngage#setInAppMessageInsets');
+      expect(calls.single.arguments, {'top': 8.0, 'bottom': 64.0});
+      expect(res.isSuccess, true);
+      expect(res.data, true);
+    });
+
+    test('defaults both to 0 (standard layout)', () async {
+      responder = (_) => true;
+      await PushEngage.setInAppMessageInsets();
+      expect(calls.single.arguments, {'top': 0.0, 'bottom': 0.0});
+    });
+
+    test('false from native (Android, iOS SDK 1.1.x) is a success', () async {
+      responder = (_) => false;
+      final res = await PushEngage.setInAppMessageInsets(bottom: 50);
+      expect(res.isSuccess, true);
+      expect(res.data, false);
+    });
+
+    test('rejects negative and non-finite values without a native call',
+        () async {
+      for (final r in [
+        await PushEngage.setInAppMessageInsets(top: -1),
+        await PushEngage.setInAppMessageInsets(bottom: double.nan),
+        await PushEngage.setInAppMessageInsets(bottom: double.infinity),
+      ]) {
+        expect(r.isSuccess, false);
+        expect(r.error, isA<ArgumentError>());
+      }
+      expect(calls, isEmpty);
+    });
+
+    test('maps a PlatformException to a failure result', () async {
+      responder = (_) => throw PlatformException(code: '400');
+      final res = await PushEngage.setInAppMessageInsets(bottom: 10);
+      expect(res.isSuccess, false);
+      expect(res.error, isA<PlatformException>());
+    });
+  });
+
   group('onIAMCustomAction', () {
     test('stream emits typed events from native', () async {
       final events = <IAMCustomAction>[];

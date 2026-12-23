@@ -65,26 +65,35 @@ void main() {
     await sub.cancel();
   });
 
-  test('deepLinkStream leaves a non-JSON string data field untouched',
-      () async {
-    messenger.setMockMethodCallHandler(channel, (call) async => null);
+  // On Android any app can send the deep-link intent, so `data` can be any
+  // string. Only a JSON object is passed on, so consumers can rely on a Map.
+  final nonMapData = <String, Object?>{
+    'a non-JSON string': 'not json',
+    'a JSON array': '[1,2]',
+    'a JSON number': '5',
+    'a JSON string': '"text"',
+    'JSON null': 'null',
+    'a native list': [1, 2],
+    'a native number': 5,
+  };
+  nonMapData.forEach((label, data) {
+    test('deepLinkStream sets data to null for $label', () async {
+      messenger.setMockMethodCallHandler(channel, (call) async => null);
 
-    final events = <Map<String, dynamic>?>[];
-    final sub = PushEngage.deepLinkStream.listen(events.add);
+      final events = <Map<String, dynamic>?>[];
+      final sub = PushEngage.deepLinkStream.listen(events.add);
 
-    await messenger.handlePlatformMessage(
-      'PushEngage',
-      const StandardMethodCodec().encodeMethodCall(
-        const MethodCall('onDeepLink', {
-          'deepLink': 'app://x',
-          'data': 'not json',
-        }),
-      ),
-      (_) {},
-    );
-    await Future<void>.delayed(Duration.zero);
+      await messenger.handlePlatformMessage(
+        'PushEngage',
+        const StandardMethodCodec().encodeMethodCall(
+          MethodCall('onDeepLink', {'deepLink': 'app://x', 'data': data}),
+        ),
+        (_) {},
+      );
+      await Future<void>.delayed(Duration.zero);
 
-    expect(events.single, {'deepLink': 'app://x', 'data': 'not json'});
-    await sub.cancel();
+      expect(events.single, {'deepLink': 'app://x', 'data': null});
+      await sub.cancel();
+    });
   });
 }

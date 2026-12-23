@@ -5,7 +5,12 @@ description: "Demonstrates how to use the pushengage_flutter_sdk plugin."
 publish_to: "none" # Remove this line if you wish to publish to pub.dev
 environment:
   sdk: ">=3.4.3 <4.0.0"
-version: 1.1.0+2
+  # The example's Android project uses the Android Gradle plugin 9 / Kotlin
+  # 2.4 versions Flutter 3.50 requires (older AGP fails to build there), and
+  # its iOS app gets the native SDK through Swift Package Manager. Apps
+  # using the plugin keep the lower minimums in the README.
+  flutter: ">=3.50.0"
+version: 1.2.0+3
 
 # Dependencies specify other packages that your package needs in order to work.
 # To automatically upgrade your package dependencies to the latest versions

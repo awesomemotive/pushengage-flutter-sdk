@@ -29,3 +29,7 @@ build/
 # Firebase configuration (project-specific)
 **/google-services.json
 **/GoogleService-Info.plist
+
+# Swift Package Manager
+.build/
+.swiftpm/

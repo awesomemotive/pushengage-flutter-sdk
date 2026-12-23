@@ -20,6 +20,10 @@ import Foundation
 /// replayed in arrival order when the callback is set. The slot and the
 /// callback channel never carry the same payload. Access is serialized via
 /// NSLock so concurrent deliveries from the SDK are safe.
+///
+/// With `capturesInitial: false` there is no initial slot: every delivery
+/// before the callback is set is queued and replayed (the
+/// `onNotificationOpened` stream, which includes the cold-boot tap).
 final class MessageBuffer {
     /// Cap on the replay queue: an app that never signals Dart readiness must
     /// not accumulate payloads for the process lifetime. Oldest drop first.
@@ -29,7 +33,12 @@ final class MessageBuffer {
     private var pendingMessages: [[String: Any]] = []
     private var initialNotification: [String: Any]?
     private var initialConsumed: Bool = false
+    private let capturesInitial: Bool
     private let lock = NSLock()
+
+    init(capturesInitial: Bool = true) {
+        self.capturesInitial = capturesInitial
+    }
 
     /// Deliver a notification payload. Fires the callback synchronously if one
     /// is registered, otherwise buffers the payload (first → initial slot,
@@ -41,7 +50,7 @@ final class MessageBuffer {
             cb(args)
             return
         }
-        if initialNotification == nil && !initialConsumed {
+        if capturesInitial && initialNotification == nil && !initialConsumed {
             initialNotification = args
         } else {
             if pendingMessages.count >= MessageBuffer.maxPendingMessages {
