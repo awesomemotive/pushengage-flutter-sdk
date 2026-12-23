@@ -41,6 +41,10 @@ example/ios/Flutter/Flutter.podspec
 # Android Gradle caches (plugin + example)
 .gradle/
 
+# Swift Package Manager build state
+.build/
+.swiftpm/
+
 # Per-user Xcode state
 **/xcuserdata/
 

@@ -10,8 +10,9 @@ import '../widgets/alert.dart';
 /// Exercises the In-App Messaging surface: fires trigger events (with
 /// optional JSON parameters) via `PushEngage.triggerIAMEvent` and
 /// Custom-action button taps arrive on `PushEngage.onIAMCustomAction`
-/// (subscribed on the home screen) and land in the event log. Mirrors the RN
-/// InAppMessagingScreen.
+/// (subscribed on the home screen) and land in the event log. Also sets fixed
+/// banner insets via `PushEngage.setInAppMessageInsets` .
+/// Mirrors the RN InAppMessagingScreen.
 class InAppMessagingScreen extends StatefulWidget {
   const InAppMessagingScreen({super.key});
 
@@ -22,13 +23,44 @@ class InAppMessagingScreen extends StatefulWidget {
 class _InAppMessagingScreenState extends State<InAppMessagingScreen> {
   final TextEditingController _eventCtl = TextEditingController();
   final TextEditingController _paramsCtl = TextEditingController();
+  final TextEditingController _insetTopCtl = TextEditingController(text: '0');
+  final TextEditingController _insetBottomCtl =
+      TextEditingController(text: '0');
   bool _triggering = false;
 
   @override
   void dispose() {
     _eventCtl.dispose();
     _paramsCtl.dispose();
+    _insetTopCtl.dispose();
+    _insetBottomCtl.dispose();
     super.dispose();
+  }
+
+  Future<void> _applyInsets() async {
+    FocusScope.of(context).unfocus();
+    final top = double.tryParse(_insetTopCtl.text.trim()) ?? -1;
+    final bottom = double.tryParse(_insetBottomCtl.text.trim()) ?? -1;
+    final res =
+        await PushEngage.setInAppMessageInsets(top: top, bottom: bottom);
+    if (!mounted) return;
+    if (res.isSuccess) {
+      final applied = res.data == true;
+      final detail = applied
+          ? 'top $top, bottom $bottom'
+          : 'not supported on this platform or SDK version';
+      SdkEventLog.instance.success('Set Banner Insets', detail);
+      await showAlert(
+          context,
+          applied ? 'Insets applied' : 'Not applied',
+          applied
+              ? 'Top banners keep $top and bottom banners $bottom of extra space.'
+              : 'The native SDK did not apply the insets.');
+    } else {
+      final msg = res.error.toString();
+      SdkEventLog.instance.error('Set Banner Insets', msg);
+      await showAlert(context, 'Set insets failed', msg);
+    }
   }
 
   Future<void> _trigger() async {
@@ -132,6 +164,41 @@ class _InAppMessagingScreenState extends State<InAppMessagingScreen> {
             ),
             const SizedBox(height: 16),
             _button('Trigger In-App Event', _triggering, _trigger),
+            const SizedBox(height: 32),
+            const Text(
+              'Banner insets: extra space (iOS points, Android dp) kept clear above top '
+              'banners and below bottom banners, for example for a tab bar. '
+              'Use 0 and 0 for the standard layout.',
+              style: TextStyle(color: DemoColors.secondary),
+            ),
+            const SizedBox(height: 12),
+            Row(children: [
+              Expanded(
+                child: TextField(
+                  controller: _insetTopCtl,
+                  keyboardType:
+                      const TextInputType.numberWithOptions(decimal: true),
+                  decoration: const InputDecoration(
+                      labelText: 'Top',
+                      border: OutlineInputBorder(),
+                      isDense: true),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: TextField(
+                  controller: _insetBottomCtl,
+                  keyboardType:
+                      const TextInputType.numberWithOptions(decimal: true),
+                  decoration: const InputDecoration(
+                      labelText: 'Bottom',
+                      border: OutlineInputBorder(),
+                      isDense: true),
+                ),
+              ),
+            ]),
+            const SizedBox(height: 16),
+            _button('Set Banner Insets', false, _applyInsets),
           ],
         ),
       ),

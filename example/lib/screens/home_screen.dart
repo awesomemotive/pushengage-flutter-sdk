@@ -15,8 +15,8 @@ import '../widgets/response_sheet.dart';
 const _jsonIndent = JsonEncoder.withIndent('  ');
 
 /// The demo's home hub — exercises the SDK via grouped action rows, surfaces
-/// results in a ResponseSheet, and streams deep links / FCM errors / cold-boot
-/// notifications into the event log. Mirrors the RN home screen.
+/// results in a ResponseSheet, and streams deep links / notification taps / FCM
+/// errors / cold-boot notifications into the event log. Mirrors the RN home screen.
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
 
@@ -33,6 +33,7 @@ class _HomeScreenState extends State<HomeScreen> {
   StreamSubscription<Map<String, dynamic>?>? _deepLinkSub;
   StreamSubscription<FcmConfigError>? _fcmSub;
   StreamSubscription<IAMCustomAction>? _inAppActionSub;
+  StreamSubscription<NotificationOpened>? _openedSub;
 
   @override
   void initState() {
@@ -48,13 +49,26 @@ class _HomeScreenState extends State<HomeScreen> {
 
     _fcmSub = PushEngage.onFcmConfigError.listen((e) {
       if (mounted) setState(() => _fcmError = e);
-      SdkEventLog.instance.error('FCM Config Error (${e.code})', e.message);
+      SdkEventLog.instance.error(_errorTitle(e), e.message);
     });
 
     _inAppActionSub = PushEngage.onIAMCustomAction.listen((action) {
       SdkEventLog.instance.success(
         'In-App Custom Action: ${action.actionId}',
         jsonEncode(action.parameters),
+      );
+    });
+
+    _openedSub = PushEngage.onNotificationOpened.listen((opened) {
+      final what = opened.actionType == NotificationActionType.taken
+          ? 'button ${opened.actionId}'
+          : 'body';
+      SdkEventLog.instance.info(
+        'Notification tapped: $what',
+        'id: ${opened.notificationId}\n'
+            'url: ${opened.url}\n'
+            'urlOpenedBySdk: ${opened.urlOpenedBySdk}\n'
+            'additionalData: ${jsonEncode(opened.additionalData)}',
       );
     });
 
@@ -66,6 +80,7 @@ class _HomeScreenState extends State<HomeScreen> {
     _deepLinkSub?.cancel();
     _fcmSub?.cancel();
     _inAppActionSub?.cancel();
+    _openedSub?.cancel();
     super.dispose();
   }
 
@@ -442,6 +457,12 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  // The stream carries App ID, site and device errors as well as Firebase
+  // ones (5001-5004), so only call 5xxx codes an FCM error.
+  static String _errorTitle(FcmConfigError e) => e.code >= 5000 && e.code < 6000
+      ? 'FCM Config Error (${e.code})'
+      : 'PushEngage Config Error (${e.code})';
+
   Widget _buildBanner() {
     final error = _fcmError!;
     return Container(
@@ -454,7 +475,7 @@ class _HomeScreenState extends State<HomeScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('FCM Config Error (${error.code})',
+                Text(_errorTitle(error),
                     style: const TextStyle(
                         color: Colors.white, fontWeight: FontWeight.bold)),
                 Text(error.message,

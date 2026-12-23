@@ -4,16 +4,25 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import androidx.activity.ComponentActivity
 import com.pushengage.pushengage.Callbacks.FcmConfigErrorListener
+import com.pushengage.pushengage.Callbacks.PushEngageLogHandler
+import com.pushengage.pushengage.Callbacks.PushEngageNotificationOpenHandler
 import com.pushengage.pushengage.Callbacks.PushEngagePermissionCallback
 import com.pushengage.pushengage.Callbacks.PushEngageResponseCallback
 import com.pushengage.pushengage.PushEngage
 import com.pushengage.pushengage.helper.PEConstants
 import com.pushengage.pushengage.helper.PEPrefs
+import com.pushengage.pushengage.iam.PEIAMInsets
+import com.pushengage.pushengage.iam.PEIAMInsetsProvider
 import com.pushengage.pushengage.iam.action.IAMCustomActionHandler
+import com.pushengage.pushengage.logging.PELogLevel
+import com.pushengage.pushengage.model.PENotificationActionType
+import com.pushengage.pushengage.model.PENotificationOpenResult
 import com.pushengage.pushengage.model.request.AddDynamicSegmentRequest
 import com.pushengage.pushengage.model.request.Goal
 import com.pushengage.pushengage.model.request.TrackEvent
@@ -29,6 +38,7 @@ import io.flutter.plugin.common.MethodChannel.Result
 import io.flutter.plugin.common.PluginRegistry
 import java.text.SimpleDateFormat
 import java.util.Locale
+import kotlin.math.roundToInt
 import org.json.JSONObject
 
 /** PushEngageFlutterSdkPlugin */
@@ -43,6 +53,24 @@ class PushEngageFlutterSdkPlugin :
     private var activity: Activity? = null
     private var activityBinding: ActivityPluginBinding? = null
 
+    // Android restarts a killed app from Recents with the activity's original
+    // intent and its saved state, so a notification tap would reach Dart a
+    // second time. The saved state records that this activity's launch intent
+    // was already handled.
+    private var launchIntentAlreadyHandled = false
+    private val saveStateListener =
+            object : ActivityPluginBinding.OnSaveInstanceStateListener {
+                override fun onSaveInstanceState(bundle: Bundle) {
+                    bundle.putBoolean(LAUNCH_INTENT_HANDLED_KEY, true)
+                }
+
+                override fun onRestoreInstanceState(bundle: Bundle?) {
+                    if (bundle?.getBoolean(LAUNCH_INTENT_HANDLED_KEY) == true) {
+                        launchIntentAlreadyHandled = true
+                    }
+                }
+            }
+
     // Cold-boot buffer: deep-link / FCM-error events may fire before Dart has
     // had a chance to subscribe (the Activity's launch intent is processed in
     // onAttachedToActivity, which can run before main() finishes wiring up
@@ -52,12 +80,23 @@ class PushEngageFlutterSdkPlugin :
     private var listenersAttached = false
     private val pendingDeepLinks = ArrayDeque<Map<String, Any?>>()
     private val pendingFcmErrors = ArrayDeque<Map<String, Any?>>()
+    private val pendingNotificationOpens = ArrayDeque<Map<String, Any?>>()
 
     private companion object {
         // Cap the cold-boot buffers: an app that never subscribes to the Dart
         // streams must not accumulate payloads for the process lifetime.
         // Oldest entries are dropped first.
         const val MAX_PENDING_EVENTS = 32
+
+        // Same tag as the native SDK, so wrapper warnings show up next to its logs.
+        const val LOG_TAG = "PushEngage"
+
+        const val LAUNCH_INTENT_HANDLED_KEY = "pushengage.launchIntentHandled"
+
+        // Extras the native SDK puts on the intents it starts for a notification
+        // tap (PEConstants.URL_EXTRA / DATA_EXTRA).
+        const val URL_EXTRA = "url"
+        const val DATA_EXTRA = "data"
     }
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -98,16 +137,107 @@ class PushEngageFlutterSdkPlugin :
                     }
                 }
         )
+
+        // Every notification tap, with its link and whether the SDK opened it.
+        // The SDK keeps taps that arrive before this is set (the tap that
+        // started the app) and hands them over on the main thread; they are
+        // buffered here until Dart subscribes.
+        PushEngage.setNotificationOpenHandler(
+                PushEngageNotificationOpenHandler { result ->
+                    deliverNotificationOpened(notificationOpenedPayload(result))
+                }
+        )
     }
 
+    private fun notificationOpenedPayload(result: PENotificationOpenResult): Map<String, Any?> {
+        val action = result.notificationAction
+        val notification = result.notification
+        return mapOf(
+                "actionType" to if (action.actionType == PENotificationActionType.TAKEN) "taken" else "opened",
+                "actionId" to action.actionId,
+                "url" to action.url,
+                "urlOpenedBySdk" to action.urlOpenedBySdk,
+                "notificationId" to notification.tag,
+                "title" to notification.title,
+                "body" to notification.body,
+                // Map<String, String>: always codec-safe.
+                "additionalData" to HashMap(notification.additionalData)
+        )
+    }
+
+    // Native SDK log lines for a Dart log handler. The SDK calls this
+    // synchronously on whichever thread logged; post to the main thread to
+    // cross the channel. Uses android.util.Log only for its own failures, so
+    // it can never log through itself.
+    private val logHandler = PushEngageLogHandler { level, tag, message, throwable ->
+        emitOnMain(
+                "onLog",
+                mapOf(
+                        "level" to level.name,
+                        "tag" to tag,
+                        "message" to message,
+                        "error" to throwable?.let { Log.getStackTraceString(it) }
+                )
+        )
+    }
+
+    // Any app on the device can send an intent to the host's exported
+    // activity, so nothing read from it may throw out of onNewIntent or
+    // onAttachedToActivity: that crashes the host app.
     private fun handleIntent(intent: Intent) {
-        val action = intent.action
-        val data = intent.data
-        if (Intent.ACTION_VIEW == action && data != null) {
-            val deepLink = data.toString()
-            val additionalData = intent.extras?.get("data")
-            deliverDeepLink(mapOf("deepLink" to deepLink, "data" to additionalData))
+        try {
+            when (intent.action) {
+                Intent.ACTION_VIEW -> {
+                    val data = intent.data ?: return
+                    // PushEngage always sends "data" as a JSON string. getStringExtra
+                    // never hands back another type (which Flutter's codec would
+                    // reject), but unparceling an extra of a class this app lacks
+                    // still throws, so a bad extra just means no data.
+                    val additionalData = try {
+                        intent.getStringExtra(DATA_EXTRA)
+                    } catch (e: RuntimeException) {
+                        Log.w(LOG_TAG, "[Flutter] Could not read the deep-link data extra; delivering the link with data null", e)
+                        null
+                    }
+                    deliverDeepLink(mapOf("deepLink" to data.toString(), "data" to additionalData))
+                }
+                // A tap whose URL the SDK does not open (none, a blocked scheme,
+                // or one no app handles) starts the app's launch intent with the
+                // URL and data as extras. A plain launcher start has neither.
+                Intent.ACTION_MAIN -> {
+                    if (!intent.hasExtra(URL_EXTRA) && !intent.hasExtra(DATA_EXTRA)) return
+                    val url = try {
+                        intent.getStringExtra(URL_EXTRA)
+                    } catch (e: RuntimeException) {
+                        null
+                    }
+                    deliverDeepLink(mapOf("deepLink" to url, "data" to readLaunchData(intent)))
+                }
+            }
+        } catch (e: RuntimeException) {
+            // Drop a malformed intent rather than crash the host app.
+            Log.w(LOG_TAG, "[Flutter] Dropped a deep-link intent that could not be delivered to Dart", e)
         }
+    }
+
+    // The native SDK sends the launch intent's data as a HashMap<String, String>.
+    // Keep only String entries, so the channel never sees another type.
+    @Suppress("DEPRECATION")
+    private fun readLaunchData(intent: Intent): Map<String, String>? {
+        val raw = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                // Checks the class before deserializing anything.
+                intent.getSerializableExtra(DATA_EXTRA, HashMap::class.java)
+            } else {
+                intent.getSerializableExtra(DATA_EXTRA) as? HashMap<*, *>
+            }
+        } catch (e: RuntimeException) {
+            Log.w(LOG_TAG, "[Flutter] Could not read the launch intent's data extra; delivering the link with data null", e)
+            null
+        } ?: return null
+        return raw.entries
+                .filter { it.key is String && it.value is String }
+                .associate { it.key as String to it.value as String }
     }
 
     private fun deliverDeepLink(payload: Map<String, Any?>) {
@@ -121,6 +251,19 @@ class PushEngageFlutterSdkPlugin :
             }
         }
         if (emitNow) emitOnMain("onDeepLink", payload)
+    }
+
+    private fun deliverNotificationOpened(payload: Map<String, Any?>) {
+        val emitNow = synchronized(bufferLock) {
+            if (listenersAttached) {
+                true
+            } else {
+                if (pendingNotificationOpens.size >= MAX_PENDING_EVENTS) pendingNotificationOpens.removeFirst()
+                pendingNotificationOpens.addLast(payload)
+                false
+            }
+        }
+        if (emitNow) emitOnMain("onNotificationOpened", payload)
     }
 
     private fun deliverFcmError(payload: Map<String, Any?>) {
@@ -138,24 +281,40 @@ class PushEngageFlutterSdkPlugin :
 
     private fun emitOnMain(method: String, payload: Map<String, Any?>) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            channel.invokeMethod(method, payload)
+            invokeSafely(method, payload)
         } else {
-            mainHandler.post { channel.invokeMethod(method, payload) }
+            mainHandler.post { invokeSafely(method, payload) }
+        }
+    }
+
+    // Flutter's codec throws IllegalArgumentException for a value type it
+    // cannot encode. Drop that event instead of crashing on the main thread
+    // (and, while draining, instead of dropping the events queued after it).
+    private fun invokeSafely(method: String, payload: Map<String, Any?>) {
+        try {
+            channel.invokeMethod(method, payload)
+        } catch (e: IllegalArgumentException) {
+            // The exception message quotes the value, so it is not logged.
+            Log.w(LOG_TAG, "[Flutter] Dropped a $method event: a value has a type the platform channel cannot send")
         }
     }
 
     private fun drainBuffersOnAttach() {
         val deepLinks: List<Map<String, Any?>>
         val fcmErrors: List<Map<String, Any?>>
+        val notificationOpens: List<Map<String, Any?>>
         synchronized(bufferLock) {
             listenersAttached = true
             deepLinks = pendingDeepLinks.toList()
             fcmErrors = pendingFcmErrors.toList()
+            notificationOpens = pendingNotificationOpens.toList()
             pendingDeepLinks.clear()
             pendingFcmErrors.clear()
+            pendingNotificationOpens.clear()
         }
         deepLinks.forEach { emitOnMain("onDeepLink", it) }
         fcmErrors.forEach { emitOnMain("onFcmConfigError", it) }
+        notificationOpens.forEach { emitOnMain("onNotificationOpened", it) }
     }
 
     override fun onMethodCall(call: MethodCall, rawResult: Result) {
@@ -690,6 +849,37 @@ class PushEngageFlutterSdkPlugin :
                         }
                 )
             }
+            "PushEngage#setInAppMessageInsets" -> {
+                val top = call.argument<Number>("top")?.toDouble() ?: 0.0
+                val bottom = call.argument<Number>("bottom")?.toDouble() ?: 0.0
+                if (!top.isFinite() || !bottom.isFinite() || top < 0 || bottom < 0) {
+                    result.error("INVALID_ARGUMENT", "top and bottom must be finite and not negative", null)
+                } else {
+                    // Fixed extra space in dp; the SDK applies top to top banners and
+                    // bottom to bottom banners, and caps it at half the screen.
+                    // 0 and 0 removes the provider: the standard layout.
+                    val insets = PEIAMInsets(top.roundToInt(), bottom.roundToInt())
+                    PushEngage.setIAMInsetsProvider(
+                            if (insets == PEIAMInsets.ZERO) null else PEIAMInsetsProvider { insets }
+                    )
+                    result.success(true)
+                }
+            }
+            "PushEngage#setLogLevel" -> {
+                val level = call.argument<String>("level")
+                        ?.let { name -> PELogLevel.values().firstOrNull { it.name == name } }
+                if (level == null) {
+                    result.error("INVALID_ARGUMENT", "Unknown log level", null)
+                } else {
+                    PushEngage.setLogLevel(level)
+                    result.success(true)
+                }
+            }
+            "PushEngage#setLogHandler" -> {
+                val enabled = call.argument<Boolean>("enabled") ?: false
+                PushEngage.setLogHandler(if (enabled) logHandler else null)
+                result.success(true)
+            }
             "PushEngage#getInitialNotification" -> {
                 // Android delivers launch notifications via the host activity's
                 // deep-link intent (handleIntent -> onDeepLink), not this method.
@@ -711,11 +901,16 @@ class PushEngageFlutterSdkPlugin :
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         PushEngage.setFcmConfigErrorListener(null)
         PushEngage.setIAMCustomActionHandler(null)
+        // The SDK keeps later taps until a handler is set again.
+        PushEngage.setNotificationOpenHandler(null)
+        // Back to logcat: nothing can receive the lines once the engine is gone.
+        PushEngage.setLogHandler(null)
         channel.setMethodCallHandler(null)
         synchronized(bufferLock) {
             listenersAttached = false
             pendingDeepLinks.clear()
             pendingFcmErrors.clear()
+            pendingNotificationOpens.clear()
         }
     }
 
@@ -723,11 +918,23 @@ class PushEngageFlutterSdkPlugin :
         activity = binding.activity
         activityBinding = binding
         binding.addOnNewIntentListener(this)
-        handleIntent(binding.activity.intent)
+        binding.addOnSaveStateListener(saveStateListener)
+        launchIntentAlreadyHandled = false
+        val launchActivity = binding.activity
+        val intent = launchActivity.intent
+        // Flutter hands plugins the restored state right after attaching them,
+        // in the same onCreate, so decide once that has run.
+        mainHandler.post {
+            val fromHistory = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+            if (activity === launchActivity && !launchIntentAlreadyHandled && !fromHistory) {
+                handleIntent(intent)
+            }
+        }
     }
 
     override fun onDetachedFromActivityForConfigChanges() {
         activityBinding?.removeOnNewIntentListener(this)
+        activityBinding?.removeOnSaveStateListener(saveStateListener)
         activityBinding = null
         activity = null
     }
@@ -736,10 +943,12 @@ class PushEngageFlutterSdkPlugin :
         activity = binding.activity
         activityBinding = binding
         binding.addOnNewIntentListener(this)
+        binding.addOnSaveStateListener(saveStateListener)
     }
 
     override fun onDetachedFromActivity() {
         activityBinding?.removeOnNewIntentListener(this)
+        activityBinding?.removeOnSaveStateListener(saveStateListener)
         activityBinding = null
         activity = null
     }

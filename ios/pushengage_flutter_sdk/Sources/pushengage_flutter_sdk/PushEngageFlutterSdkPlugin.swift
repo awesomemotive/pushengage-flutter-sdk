@@ -11,6 +11,9 @@ public class PushEngageFlutterSdkPlugin: NSObject,
     private static var didConfigureSDK = false
     // Cold-boot replay buffer — see MessageBuffer.swift.
     let buffer = MessageBuffer()
+    // Replay queue for onNotificationOpened: keeps every tap until Dart
+    // listens, the cold-boot one included.
+    let openBuffer = MessageBuffer(capturesInitial: false)
     public static func register(with registrar: FlutterPluginRegistrar) {
         self.channel = FlutterMethodChannel(
             name: "PushEngage", binaryMessenger: registrar.messenger())
@@ -59,6 +62,7 @@ public class PushEngageFlutterSdkPlugin: NSObject,
             // Route through the buffer: cold-boot taps land in the initial slot
             // (drained by getInitialNotification); runtime taps fire onDeepLink.
             self?.buffer.deliver(arguments)
+            self?.openBuffer.deliver(PushEngageFlutterSdkPlugin.notificationOpenedPayload(result))
         }
 
         // Forward in-app message custom-action taps to Dart. No MessageBuffer
@@ -531,6 +535,28 @@ public class PushEngageFlutterSdkPlugin: NSObject,
                 }
             }
 
+        case "PushEngage#setInAppMessageInsets":
+            guard let args = call.arguments as? [String: Any],
+                let top = (args["top"] as? NSNumber)?.doubleValue,
+                let bottom = (args["bottom"] as? NSNumber)?.doubleValue,
+                top.isFinite, bottom.isFinite, top >= 0, bottom >= 0
+            else {
+                result(
+                    FlutterError(
+                        code: "400",
+                        message: "top and bottom must be finite and not negative",
+                        details: nil))
+                return
+            }
+            PushEngageFlutterSdkPlugin.setInAppMessageInsets(
+                top: CGFloat(top), bottom: CGFloat(bottom))
+            result(true)
+
+        case "PushEngage#setLogLevel", "PushEngage#setLogHandler":
+            // The iOS SDK has no log levels or log handler, only enableLogging.
+            // false tells Dart nothing was applied.
+            result(false)
+
         case "PushEngage#runConfigValidation":
             // iOS has no FCM config surface; resolve true so shared Dart code
             // can call this without a platform guard.
@@ -548,9 +574,42 @@ public class PushEngageFlutterSdkPlugin: NSObject,
                         "onDeepLink", arguments: args)
                 }
             }
+            openBuffer.setCallback { args in
+                DispatchQueue.main.async {
+                    PushEngageFlutterSdkPlugin.channel?.invokeMethod(
+                        "onNotificationOpened", arguments: args)
+                }
+            }
             result(nil)
         default:
             result(FlutterMethodNotImplemented)
+        }
+    }
+
+    /// The onNotificationOpened payload for a tap.
+    static func notificationOpenedPayload(_ result: PENotificationOpenResult) -> [String: Any] {
+        let action = result.notificationAction
+        let notification = result.notification
+        return [
+            "actionType": action.actionType == .taken ? "taken" : "opened",
+            "actionId": action.actionID ?? NSNull(),
+            "url": action.url ?? NSNull(),
+            "urlOpenedBySdk": action.urlOpenedBySdk,
+            "notificationId": notification.tag.isEmpty ? NSNull() : notification.tag,
+            "title": notification.title ?? NSNull(),
+            "body": notification.body ?? NSNull(),
+            "additionalData": notification.additionalData ?? [:],
+        ]
+    }
+
+    /// Installs a native insets provider that returns fixed values (Dart can't
+    /// answer a synchronous native callback). Both values 0 removes it.
+    static func setInAppMessageInsets(top: CGFloat, bottom: CGFloat) {
+        if top == 0 && bottom == 0 {
+            PushEngage.setIAMInsetsProvider(nil)
+        } else {
+            let insets = UIEdgeInsets(top: top, left: 0, bottom: bottom, right: 0)
+            PushEngage.setIAMInsetsProvider { _ in insets }
         }
     }
 

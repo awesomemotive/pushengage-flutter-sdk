@@ -12,6 +12,8 @@ import 'package:pushengage_flutter_sdk/model/fcm_config_error.dart';
 import 'package:pushengage_flutter_sdk/model/environment.dart';
 import 'package:pushengage_flutter_sdk/model/identify_fields.dart';
 import 'package:pushengage_flutter_sdk/model/iam_custom_action.dart';
+import 'package:pushengage_flutter_sdk/model/log_record.dart';
+import 'package:pushengage_flutter_sdk/model/notification_opened.dart';
 import 'package:pushengage_flutter_sdk/model/track_event_payload.dart';
 import 'package:pushengage_flutter_sdk/helper/pushengage_result.dart';
 
@@ -24,6 +26,8 @@ export 'package:pushengage_flutter_sdk/model/fcm_config_error.dart';
 export 'package:pushengage_flutter_sdk/model/goal.dart';
 export 'package:pushengage_flutter_sdk/model/identify_fields.dart';
 export 'package:pushengage_flutter_sdk/model/iam_custom_action.dart';
+export 'package:pushengage_flutter_sdk/model/log_record.dart';
+export 'package:pushengage_flutter_sdk/model/notification_opened.dart';
 export 'package:pushengage_flutter_sdk/model/track_event_payload.dart';
 export 'package:pushengage_flutter_sdk/model/trigger_alert.dart';
 export 'package:pushengage_flutter_sdk/model/trigger_campaign.dart';
@@ -33,12 +37,24 @@ class PushEngage {
   static StreamController<Map<String, dynamic>>? _deepLinkController;
   static StreamController<FcmConfigError>? _fcmErrorController;
   static StreamController<IAMCustomAction>? _iamCustomActionController;
+  static StreamController<NotificationOpened>? _notificationOpenedController;
+
+  /// Taps that arrived while nothing listened to [onNotificationOpened], kept
+  /// for its next listener. The native side replays its kept taps as soon as
+  /// Dart attaches, which happens on first use of *any* stream, and a
+  /// broadcast stream drops events that have no listener.
+  static final List<NotificationOpened> _pendingNotificationOpens = [];
+  static const int _maxPendingNotificationOpens = 32;
+  static void Function(PushEngageLogRecord record)? _logHandler;
   static bool _listenersAttached = false;
-  static const _sdkVersion = "1.1.0";
+  static const _sdkVersion = "1.2.0";
 
   /// A stream of deep link data emitted when a notification is tapped while
   /// the app is running. Lazily initialized as a broadcast stream so multiple
   /// listeners are supported.
+  ///
+  /// Each event has a `deepLink` URL and `data`, the notification's
+  /// additional data as a `Map`, or `null` when there is none.
   ///
   /// Cold-boot taps (notification taps that launch the app from a force-quit
   /// state on iOS) are NOT delivered here — use [getInitialNotification] for
@@ -48,11 +64,13 @@ class PushEngage {
     return _deepLinkController!.stream;
   }
 
-  /// A stream of FCM configuration errors (Android only).
+  /// A stream of PushEngage integration errors (Android only).
   ///
-  /// Emits a [FcmConfigError] when the device's Firebase configuration does
-  /// not match the PushEngage dashboard (sender id / project id mismatch) or
-  /// the local config is invalid. Never emits on iOS.
+  /// Emits a [FcmConfigError] for App ID and setup problems (`1xxx`), sites
+  /// or subscribers PushEngage rejected (`2xxx`), device conflicts (`3xxx`)
+  /// and Firebase configuration mismatches (`5001`–`5004`). Check
+  /// [FcmConfigError.code] before treating an event as a Firebase error. See
+  /// [FcmConfigError] for the codes. Never emits on iOS.
   static Stream<FcmConfigError> get onFcmConfigError {
     _ensureListeners();
     return _fcmErrorController!.stream;
@@ -69,6 +87,26 @@ class PushEngage {
     return _iamCustomActionController!.stream;
   }
 
+  /// A stream of every tap on a PushEngage notification: its body or one of
+  /// its action buttons.
+  ///
+  /// Each [NotificationOpened] says what was tapped, its [NotificationOpened.url]
+  /// and whether the SDK already opened that link
+  /// ([NotificationOpened.urlOpenedBySdk]), plus the notification's ID, title,
+  /// body and additional data. Use it to route a tap or record it. Check
+  /// `urlOpenedBySdk` before opening `url` yourself, so a link is not opened
+  /// twice.
+  ///
+  /// Unlike [deepLinkStream], it includes taps on links the SDK opened in the
+  /// browser, and the tap that started the app: taps that arrive while nothing
+  /// listens are kept (up to 32) and delivered to the next listener, even when
+  /// the app subscribed to another PushEngage stream first.
+  /// Sponsored notifications are not delivered.
+  static Stream<NotificationOpened> get onNotificationOpened {
+    _ensureListeners();
+    return _notificationOpenedController!.stream;
+  }
+
   /// Installs the single native→Dart method-call handler (once) and signals
   /// native that Dart is ready. On iOS this drains the cold-boot replay queue
   /// and routes runtime taps through `onDeepLink`; on Android it is a no-op.
@@ -80,6 +118,9 @@ class PushEngage {
     _fcmErrorController ??= StreamController<FcmConfigError>.broadcast();
     _iamCustomActionController ??=
         StreamController<IAMCustomAction>.broadcast();
+    _notificationOpenedController ??=
+        StreamController<NotificationOpened>.broadcast(
+            onListen: _deliverPendingNotificationOpens);
     if (_listenersAttached) return;
     _listenersAttached = true;
     _channel.setMethodCallHandler(_handleNativeCall);
@@ -96,20 +137,32 @@ class PushEngage {
     );
   }
 
+  /// Gives the taps kept while nothing listened to the listener that just
+  /// subscribed. Called when [onNotificationOpened] goes from no listeners to
+  /// one, so each kept tap is delivered once.
+  static void _deliverPendingNotificationOpens() {
+    if (_pendingNotificationOpens.isEmpty) return;
+    final taps = List<NotificationOpened>.of(_pendingNotificationOpens);
+    _pendingNotificationOpens.clear();
+    taps.forEach(_notificationOpenedController!.add);
+  }
+
   static Future<dynamic> _handleNativeCall(MethodCall call) async {
     switch (call.method) {
       case 'onDeepLink':
         final arguments = Map<String, dynamic>.from(call.arguments as Map);
         // `data` may arrive as a JSON string; decode it so consumers always
-        // see a Map.
-        final data = arguments['data'];
+        // see a Map. On Android any app can send this intent, so anything
+        // that is not a JSON object becomes null rather than another type.
+        var data = arguments['data'];
         if (data is String) {
           try {
-            arguments['data'] = jsonDecode(data);
+            data = jsonDecode(data);
           } on FormatException {
-            // Not JSON — leave as-is.
+            data = null;
           }
         }
+        arguments['data'] = data is Map ? data : null;
         DebugLogger.log("Data from deeplink: $arguments");
         _deepLinkController?.add(arguments);
         break;
@@ -126,6 +179,36 @@ class PushEngage {
           actionId: map['actionId'] as String,
           parameters: Map<String, String>.from(map['parameters'] as Map),
         ));
+        break;
+      case 'onNotificationOpened':
+        final args = call.arguments;
+        if (args is Map) {
+          final tap = NotificationOpened.fromMap(args);
+          final controller = _notificationOpenedController;
+          if (controller != null && controller.hasListener) {
+            controller.add(tap);
+          } else {
+            // Keep the most recent taps, like the native side does.
+            _pendingNotificationOpens.add(tap);
+            if (_pendingNotificationOpens.length >
+                _maxPendingNotificationOpens) {
+              _pendingNotificationOpens.removeAt(0);
+            }
+          }
+        }
+        break;
+      case 'onLog':
+        final args = call.arguments;
+        final handler = _logHandler;
+        if (args is Map && handler != null) {
+          try {
+            handler(PushEngageLogRecord.fromMap(args));
+          } catch (e) {
+            // A throwing handler must not break the method-call handler for
+            // the other native events.
+            DebugLogger.log('Log handler threw: $e');
+          }
+        }
         break;
     }
     return null;
@@ -272,6 +355,59 @@ class PushEngage {
           .invokeMethod('PushEngage#enableLogging', {'status': shouldEnable});
     } catch (e) {
       DebugLogger.log('Failed to enable logging: $e');
+    }
+  }
+
+  /// Sets how much the native PushEngage SDK logs (Android only).
+  ///
+  /// The default is [PushEngageLogLevel.debug] in debuggable builds and
+  /// [PushEngageLogLevel.warn] in release builds. [PushEngageLogLevel.none]
+  /// turns the SDK's logs off. This replaces any level set with
+  /// [enableLogging] before, and the next call to [enableLogging] replaces
+  /// it. Can be called before [setAppId].
+  ///
+  /// Resolves `true` when the level was applied and `false` on iOS, whose SDK
+  /// only has [enableLogging].
+  static Future<PushEngageResult<bool>> setLogLevel(
+      PushEngageLogLevel level) async {
+    try {
+      final applied = await _channel.invokeMethod<bool>(
+              'PushEngage#setLogLevel', {'level': level.name.toUpperCase()}) ??
+          false;
+      return PushEngageResult.success(applied);
+    } catch (e) {
+      return PushEngageResult.failure(e);
+    }
+  }
+
+  /// Sends the native PushEngage SDK's log lines to [handler] instead of
+  /// logcat (Android only), for example to route them into your own logger or
+  /// crash reporter.
+  ///
+  /// [handler] gets every line that passes the level set with [setLogLevel],
+  /// with personal data removed from the message. While a handler is set the
+  /// SDK does not also print to logcat, so lines are not duplicated. Pass
+  /// `null` to remove it and go back to logcat. Lines arrive on the main
+  /// isolate shortly after the SDK logs them; keep the handler quick.
+  ///
+  /// Resolves `true` when the handler was set (or removed) and `false` on iOS,
+  /// whose SDK has no log handler; the handler is then not kept.
+  static Future<PushEngageResult<bool>> setLogHandler(
+      void Function(PushEngageLogRecord record)? handler) async {
+    // The native side sends lines through the same method-call handler as the
+    // other events, so make sure it is installed first.
+    _ensureListeners();
+    final previous = _logHandler;
+    _logHandler = handler;
+    try {
+      final applied = await _channel.invokeMethod<bool>(
+              'PushEngage#setLogHandler', {'enabled': handler != null}) ??
+          false;
+      if (!applied) _logHandler = null;
+      return PushEngageResult.success(applied);
+    } catch (e) {
+      _logHandler = previous;
+      return PushEngageResult.failure(e);
     }
   }
 
@@ -809,6 +945,37 @@ class PushEngage {
           'PushEngage#triggerIAMEvent',
           {'eventName': eventName, 'parameters': parameters});
       return PushEngageResult.success(result);
+    } catch (e) {
+      return PushEngageResult.failure(e);
+    }
+  }
+
+  /// Keeps `top` and `bottom` banner in-app messages clear of your app's own
+  /// navigation, such as a tab bar, toolbar or bottom navigation bar.
+  ///
+  /// [top] and [bottom] are extra space in logical pixels (iOS points,
+  /// Android dp), added on top of the safe area and the SDK's standard margin: [top] is used for
+  /// top banners and [bottom] for bottom banners. Center and full-screen
+  /// messages are not affected. The values stay in place until you call this
+  /// again, so call it whenever your layout changes (for example when a screen
+  /// with a tab bar opens or closes). Pass `0` for both to go back to the
+  /// standard layout.
+  ///
+  /// On Android the values are rounded to whole dp, and the SDK caps the extra
+  /// space at half the screen height. Resolves `true` when the insets were
+  /// applied. Negative or non-finite values resolve to a failure.
+  static Future<PushEngageResult<bool>> setInAppMessageInsets(
+      {double top = 0, double bottom = 0}) async {
+    if (!top.isFinite || !bottom.isFinite || top < 0 || bottom < 0) {
+      return PushEngageResult.failure(ArgumentError(
+          'top and bottom must be finite and not negative (got top: $top, bottom: $bottom)'));
+    }
+    try {
+      final applied = await _channel.invokeMethod<bool>(
+              'PushEngage#setInAppMessageInsets',
+              {'top': top, 'bottom': bottom}) ??
+          false;
+      return PushEngageResult.success(applied);
     } catch (e) {
       return PushEngageResult.failure(e);
     }
